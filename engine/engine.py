@@ -27,7 +27,7 @@ class InferenceEngine:
 
         metrics.start()
 
-        generated_text = self.runner.generate(
+        generated_text = self.runner.custom_generate(
             prompt=prompt,
             max_new_tokens=max_new_tokens,
             temperature=temperature,
@@ -47,3 +47,16 @@ class InferenceEngine:
             "generated_text": generated_text,
             "metrics": metrics.report(),
         }
+        
+    def stream(
+        self,
+        prompt,
+        max_new_tokens,
+        temperature,
+    ):
+
+        yield from self.runner.stream_generate(
+            prompt=prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+        )

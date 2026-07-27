@@ -1,6 +1,5 @@
-# api/routes.py
-
 from fastapi import APIRouter
+from fastapi.responses import StreamingResponse
 
 from api.schemas import (
     GenerateRequest,
@@ -8,7 +7,6 @@ from api.schemas import (
 )
 
 from engine.engine import InferenceEngine
-
 
 router = APIRouter()
 
@@ -21,18 +19,27 @@ engine = InferenceEngine()
 )
 def generate(request: GenerateRequest):
 
-    result = engine.generate(
+    return engine.generate(
         prompt=request.prompt,
         max_new_tokens=request.max_new_tokens,
         temperature=request.temperature,
     )
 
-    return result
+
+@router.post("/stream")
+def stream(request: GenerateRequest):
+
+    return StreamingResponse(
+        engine.stream(
+            prompt=request.prompt,
+            max_new_tokens=request.max_new_tokens,
+            temperature=request.temperature,
+        ),
+        media_type="text/plain",
+    )
 
 
 @router.get("/health")
 def health():
 
-    return {
-        "status": "healthy"
-    }
+    return {"status": "healthy"}
