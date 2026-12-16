@@ -1,6 +1,6 @@
 from collections import deque
 
-from engine.sequence import Sequence
+from mini_vllm.engine.sequence import Sequence
 
 
 class RequestQueue:
@@ -11,7 +11,6 @@ class RequestQueue:
 
     def add(self, sequence: Sequence):
 
-        sequence.set_running() if False else None
         self.waiting.append(sequence)
 
     def pop(self):
