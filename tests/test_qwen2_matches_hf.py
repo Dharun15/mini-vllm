@@ -8,7 +8,8 @@ import pytest
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from mini_vllm.model import Qwen2ForCausalLM, greedy_generate
+from mini_vllm.memory import BlockManager, KVPool
+from mini_vllm.model import Qwen2ForCausalLM, greedy_generate, run_step
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -66,12 +67,13 @@ def test_greedy_generation_matches(models, prompt):
 
 
 def test_cached_decode_equals_full_recompute(models):
-    """Decoding with the KV cache must give the same logits as re-running
-    the whole sequence from scratch — this is what the cache promises."""
+    """Decoding with the paged KV cache must give the same logits as
+    re-running the whole sequence from scratch: that's the cache's promise."""
     tok, ours, _ = models
-    ids = encode(tok, PROMPTS[0])
-    cache = ours.new_kv_cache()
-    ours(ids[:, :-1], cache)
-    cached = ours(ids[:, -1:], cache)[:, -1]
-    full = ours(ids)[:, -1]
+    ids = encode(tok, PROMPTS[0])[0].tolist()
+    pool = KVPool.for_model(ours, memory_gb=0.05, block_size=4)
+    manager = BlockManager(pool.num_blocks, pool.block_size)
+    run_step(ours, pool, manager, [(0, ids[:-1])])
+    cached = run_step(ours, pool, manager, [(0, ids[-1:])])[0]
+    full = ours(torch.tensor([ids], device=DEVICE))[0, -1]
     assert (cached - full).abs().max().item() < 1e-3

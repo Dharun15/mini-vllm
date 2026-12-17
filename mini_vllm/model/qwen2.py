@@ -91,31 +91,6 @@ def apply_rope(q, k, cos, sin):
     return q * cos + rotate_half(q) * sin, k * cos + rotate_half(k) * sin
 
 
-class KVCache:
-    """Simplest possible cache: one growing tensor per layer.
-
-    F2 replaces this with a paged block pool. Keeping it behind this tiny
-    interface (`update`) means the model code barely changes then.
-    """
-
-    def __init__(self, num_layers: int):
-        self.k = [None] * num_layers
-        self.v = [None] * num_layers
-
-    @property
-    def seq_len(self) -> int:
-        return 0 if self.k[0] is None else self.k[0].shape[2]
-
-    def update(self, layer: int, k: torch.Tensor, v: torch.Tensor):
-        # k, v: [B, KVH, T, D] -> returns all keys/values so far [B, KVH, S, D]
-        if self.k[layer] is None:
-            self.k[layer], self.v[layer] = k, v
-        else:
-            self.k[layer] = torch.cat([self.k[layer], k], dim=2)
-            self.v[layer] = torch.cat([self.v[layer], v], dim=2)
-        return self.k[layer], self.v[layer]
-
-
 class Attention(nn.Module):
     def __init__(self, cfg: Qwen2Config, layer_idx: int):
         super().__init__()
@@ -129,7 +104,7 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, bias=True)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, cfg.hidden_size, bias=False)
 
-    def forward(self, x, cos, sin, kv_cache: KVCache | None, attn_mask):
+    def forward(self, x, cos, sin, ctx, attn_mask):
         B, T, _ = x.shape
         q = self.q_proj(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
@@ -137,8 +112,16 @@ class Attention(nn.Module):
 
         q, k = apply_rope(q, k, cos, sin)
 
-        if kv_cache is not None:
-            k, v = kv_cache.update(self.layer_idx, k, v)
+        if ctx is not None:
+            # Paged cache: store this step's K/V in their slots, then read back
+            # every token of each sequence (cached + new) from the pool.
+            k_flat = k.transpose(1, 2).reshape(B * T, self.num_kv_heads, self.head_dim)
+            v_flat = v.transpose(1, 2).reshape(B * T, self.num_kv_heads, self.head_dim)
+            slots = ctx.slot_mapping.reshape(-1)
+            valid = slots >= 0  # skip padding tokens
+            ctx.pool.write(self.layer_idx, slots[valid], k_flat[valid], v_flat[valid])
+            k, v = ctx.pool.gather(self.layer_idx, ctx.gather_slots)  # [B, S, KVH, D]
+            k, v = k.transpose(1, 2), v.transpose(1, 2)
 
         # Grouped-query attention: 14 query heads share 2 key/value heads,
         # so each KV head serves 7 query heads. Expand KV to match.
@@ -174,8 +157,8 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, cos, sin, kv_cache, attn_mask):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, kv_cache, attn_mask)
+    def forward(self, x, cos, sin, ctx, attn_mask):
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, ctx, attn_mask)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
@@ -206,34 +189,34 @@ class Qwen2ForCausalLM(nn.Module):
             # Input embedding and output projection share one matrix.
             self.lm_head.weight = self.model.embed_tokens.weight
 
-    def new_kv_cache(self) -> KVCache:
-        return KVCache(self.config.num_hidden_layers)
-
     @torch.no_grad()
-    def forward(self, input_ids: torch.Tensor, kv_cache: KVCache | None = None):
+    def forward(self, input_ids: torch.Tensor, positions=None, ctx=None):
         """input_ids: [B, T] new tokens. Returns logits [B, T, vocab].
 
-        If kv_cache holds S_past tokens already, the new tokens get
-        positions S_past .. S_past+T-1 and attend to everything before them.
+        Two modes:
+          * ctx is None: no cache. The batch is T fresh tokens per row,
+            positions 0..T-1, plain causal mask. (Used to check correctness.)
+          * ctx given (see model/batch.py): K/V go into the paged pool and
+            positions / mask come from ctx, so rows may have different
+            lengths and different amounts of cached history.
         """
         B, T = input_ids.shape
-        past = kv_cache.seq_len if kv_cache is not None else 0
         device = input_ids.device
 
-        positions = torch.arange(past, past + T, device=device).expand(B, T)
+        if ctx is None:
+            positions = torch.arange(T, device=device).expand(B, T)
+            attn_mask = None
+            if T > 1:
+                idx = torch.arange(T, device=device)
+                attn_mask = idx[None, :] <= idx[:, None]  # [T, T], True = may attend
+        else:
+            attn_mask = ctx.attn_mask
+
         x = self.model.embed_tokens(input_ids)
         cos, sin = self.rotary(positions, x.dtype)
 
-        # Causal mask: new token i may see cached tokens and new tokens <= i.
-        # A single decode token (T == 1) can see everything, so no mask.
-        attn_mask = None
-        if T > 1:
-            q_pos = torch.arange(past, past + T, device=device)[:, None]
-            k_pos = torch.arange(past + T, device=device)[None, :]
-            attn_mask = k_pos <= q_pos  # [T, S], True = may attend
-
         for layer in self.model.layers:
-            x = layer(x, cos, sin, kv_cache, attn_mask)
+            x = layer(x, cos, sin, ctx, attn_mask)
 
         return self.lm_head(self.model.norm(x))
 
@@ -258,18 +241,3 @@ class Qwen2ForCausalLM(nn.Module):
         # Buffers created under "meta" must be rebuilt on a real device.
         model.rotary = RotaryEmbedding(cfg.head_dim, cfg.rope_theta)
         return model.to(device=device, dtype=dtype).eval()
-
-
-@torch.no_grad()
-def greedy_generate(model: Qwen2ForCausalLM, input_ids: torch.Tensor, max_new_tokens: int, eos_id=None):
-    """Prefill once, then decode one token at a time reusing the KV cache."""
-    cache = model.new_kv_cache()
-    logits = model(input_ids, cache)
-    out = []
-    for _ in range(max_new_tokens):
-        next_id = logits[:, -1].argmax(-1, keepdim=True)  # [B, 1]
-        out.append(next_id)
-        if eos_id is not None and (next_id == eos_id).all():
-            break
-        logits = model(next_id, cache)
-    return torch.cat(out, dim=1)

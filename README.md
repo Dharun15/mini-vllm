@@ -12,8 +12,10 @@ saying why it took as long as it did.
 ```
 mini_vllm/
   model/      our own Qwen2 forward pass (loads HF weights)
+  memory/     paged KV cache: block manager + GPU pool
   engine/     sequences, request queue, engine loop
 tests/        correctness tests (compared against HuggingFace)
+bench/        demos and benchmarks
 docs/         step-by-step explainers + research
 ```
 
@@ -22,8 +24,8 @@ docs/         step-by-step explainers + research
 | Step | What | Status |
 |---|---|---|
 | F1 | Own Qwen2 forward pass, verified against HF | done |
-| F2 | Paged KV cache + block manager with a memory cap | next |
-| F3 | Engine loop + continuous batching + API server | |
+| F2 | Paged KV cache + block manager with a memory cap | done |
+| F3 | Engine loop + continuous batching + API server | next |
 | F4 | CUDA graphs + benchmarks vs HF / Ollama | |
 | B1–B4 | Latency receipts, scheduling policies, trace replay, demo | |
 
