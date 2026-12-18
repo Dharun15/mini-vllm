@@ -26,6 +26,8 @@ import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 
+from mini_vllm.model import fused
+
 
 @dataclass
 class Qwen2Config:
@@ -115,10 +117,7 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return self.weight * x.to(dtype)
+        return fused.rms_norm(x, self.weight, self.eps)
 
 
 class RotaryEmbedding(nn.Module):
@@ -135,15 +134,6 @@ class RotaryEmbedding(nn.Module):
         freqs = positions[..., None].float() * self.inv_freq  # [B, T, D/2]
         emb = torch.cat([freqs, freqs], dim=-1)
         return emb.cos()[:, None].to(dtype), emb.sin()[:, None].to(dtype)
-
-
-def rotate_half(x: torch.Tensor) -> torch.Tensor:
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat([-x2, x1], dim=-1)
-
-
-def apply_rope(q, k, cos, sin):
-    return q * cos + rotate_half(q) * sin, k * cos + rotate_half(k) * sin
 
 
 class Attention(nn.Module):
@@ -167,7 +157,7 @@ class Attention(nn.Module):
         q = q.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
         k = k.view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        q, k = apply_rope(q, k, cos, sin)
+        q, k = fused.apply_rope(q, k, cos, sin)
 
         if getattr(ctx, "is_decode", False):
             out = self._decode_attention(q, k, v, ctx)
@@ -218,9 +208,8 @@ class Attention(nn.Module):
 
         # Group the 14 query heads as 2 KV heads x 7, so no KV copy is needed.
         qg = q[:, :, 0].view(B, self.num_kv_heads, -1, self.head_dim).transpose(0, 1)  # [KVH,B,G,D]
-        scores = (qg @ keys.transpose(-1, -2)).float() * self.scale  # [KVH, B, G, S]
-        scores = scores.masked_fill(~ctx.key_mask[None, :, None, :], float("-inf"))
-        probs = scores.softmax(-1).to(q.dtype)
+        scores = qg @ keys.transpose(-1, -2)  # [KVH, B, G, S]
+        probs = fused.masked_softmax(scores, ctx.key_mask[None, :, None, :], self.scale, q.dtype)
         out = (probs @ values).transpose(0, 1)  # [B, KVH, G, D]
         return out.reshape(B, 1, self.q_size)
 
@@ -235,8 +224,7 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
 
     def forward(self, x):
-        gate, up = self.gate_up_proj(x).split(self.intermediate_size, dim=-1)
-        return self.down_proj(F.silu(gate) * up)
+        return self.down_proj(fused.silu_mul(self.gate_up_proj(x), self.intermediate_size))
 
 
 class DecoderLayer(nn.Module):
@@ -248,9 +236,11 @@ class DecoderLayer(nn.Module):
         self.mlp = MLP(cfg)
 
     def forward(self, x, cos, sin, ctx, attn_mask):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, ctx, attn_mask)
-        x = x + self.mlp(self.post_attention_layernorm(x))
-        return x
+        h = self.self_attn(self.input_layernorm(x), cos, sin, ctx, attn_mask)
+        # Residual add and the next norm in one fused kernel.
+        norm = self.post_attention_layernorm
+        x, h = fused.add_rms_norm(h, x, norm.weight, norm.eps)
+        return x + self.mlp(h)
 
 
 class Qwen2Body(nn.Module):

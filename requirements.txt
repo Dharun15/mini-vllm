@@ -6,3 +6,5 @@ uvicorn
 sentencepiece
 protobuf
 pydanticpytest
+triton-windows; sys_platform == "win32"
+httpx

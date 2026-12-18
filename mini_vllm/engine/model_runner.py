@@ -114,13 +114,14 @@ class ModelRunner:
         # Warm up (lazy CUDA/cuBLAS init must not happen during capture).
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
+        # Run every shape once first: lazy CUDA/cuBLAS init and torch.compile
+        # (re)compilation must not happen while a graph is being recorded.
         with torch.cuda.stream(stream):
-            for _ in range(2):
-                self._forward_decode(self.batch_buckets[-1], self.block_buckets[-1])
-        torch.cuda.current_stream().wait_stream(stream)
-
-        with torch.cuda.stream(stream):
-            self._forward_prefill(self.token_buckets[-1])
+            for N in self.token_buckets:
+                self._forward_prefill(N)
+            for NB in self.block_buckets:
+                for B in self.batch_buckets:
+                    self._forward_decode(B, NB)
         torch.cuda.current_stream().wait_stream(stream)
 
         # Largest first so smaller graphs reuse its memory pool.
