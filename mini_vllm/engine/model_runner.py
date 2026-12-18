@@ -32,7 +32,9 @@ class ModelRunner:
         bs = pool.block_size
         self.max_blocks = -(-max_model_len // bs)
         self.batch_buckets = _buckets(max_num_seqs, [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128])
-        self.block_buckets = _buckets(self.max_blocks, [256 // bs, 512 // bs, 1024 // bs, 2048 // bs])
+        # Context-length buckets every 256 tokens: a 560-token context pays for
+        # 768 slots of attention, not 1024.
+        self.block_buckets = _buckets(self.max_blocks, [t // bs for t in range(256, 8193, 256)])
 
         maxB = self.batch_buckets[-1]
         self.input_ids = torch.zeros(maxB, 1, dtype=torch.long, device=self.device)

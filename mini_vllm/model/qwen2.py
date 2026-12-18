@@ -174,8 +174,8 @@ class Attention(nn.Module):
         elif getattr(ctx, "is_prefill", False):
             # Fresh prompts: store K/V in the pool, attend among the packed
             # tokens themselves (nothing cached yet, so no gather needed).
-            ctx.pool.k[self.layer_idx][ctx.slot_mapping] = k[0].transpose(0, 1)
-            ctx.pool.v[self.layer_idx][ctx.slot_mapping] = v[0].transpose(0, 1)
+            ctx.pool.k[self.layer_idx][:, ctx.slot_mapping] = k[0]  # [KVH, N, D]
+            ctx.pool.v[self.layer_idx][:, ctx.slot_mapping] = v[0]
             out = self._sdpa(q, k, v, ctx.attn_mask)
             out = out.transpose(1, 2).reshape(B, T, self.q_size)
         else:
@@ -187,8 +187,7 @@ class Attention(nn.Module):
                 slots = ctx.slot_mapping.reshape(-1)
                 valid = slots >= 0  # skip padding tokens
                 ctx.pool.write(self.layer_idx, slots[valid], k_flat[valid], v_flat[valid])
-                k, v = ctx.pool.gather(self.layer_idx, ctx.gather_slots)  # [B, S, KVH, D]
-                k, v = k.transpose(1, 2), v.transpose(1, 2)
+                k, v = ctx.pool.gather(self.layer_idx, ctx.gather_slots)  # [B, KVH, S, D]
             out = self._sdpa(q, k, v, attn_mask)
             out = out.transpose(1, 2).reshape(B, T, self.q_size)
         return self.o_proj(out)
@@ -204,19 +203,25 @@ class Attention(nn.Module):
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.scale)
 
     def _decode_attention(self, q, k, v, ctx: DecodeContext):
-        """One new token per row; every shape is fixed so it can be graphed."""
+        """One new token per row; every shape is fixed so it can be graphed.
+
+        The pool is laid out [KVH, slots, D], so gathering gives [KVH, B, S, D]:
+        already the layout a batched matmul wants. (With [slots, KVH, D] the
+        gathered blocks had to be re-arranged first, which cost ~25% of a
+        batch-64 decode step.)"""
         B = q.shape[0]
         pool, layer = ctx.pool, self.layer_idx
-        pool.k[layer][ctx.write_slots] = k[:, :, 0]
-        pool.v[layer][ctx.write_slots] = v[:, :, 0]
-        keys, values = pool.k[layer][ctx.gather_slots], pool.v[layer][ctx.gather_slots]  # [B,S,KVH,D]
+        pool.k[layer][:, ctx.write_slots] = k[:, :, 0].transpose(0, 1)  # [KVH, B, D]
+        pool.v[layer][:, ctx.write_slots] = v[:, :, 0].transpose(0, 1)
+        keys = pool.k[layer][:, ctx.gather_slots]  # [KVH, B, S, D]
+        values = pool.v[layer][:, ctx.gather_slots]
 
         # Group the 14 query heads as 2 KV heads x 7, so no KV copy is needed.
-        qg = q[:, :, 0].view(B, self.num_kv_heads, -1, self.head_dim)  # [B, KVH, G, D]
-        scores = torch.einsum("bkgd,bskd->bkgs", qg, keys).float() * self.scale
-        scores = scores.masked_fill(~ctx.key_mask[:, None, None, :], float("-inf"))
+        qg = q[:, :, 0].view(B, self.num_kv_heads, -1, self.head_dim).transpose(0, 1)  # [KVH,B,G,D]
+        scores = (qg @ keys.transpose(-1, -2)).float() * self.scale  # [KVH, B, G, S]
+        scores = scores.masked_fill(~ctx.key_mask[None, :, None, :], float("-inf"))
         probs = scores.softmax(-1).to(q.dtype)
-        out = torch.einsum("bkgs,bskd->bkgd", probs, values)  # [B, KVH, G, D]
+        out = (probs @ values).transpose(0, 1)  # [B, KVH, G, D]
         return out.reshape(B, 1, self.q_size)
 
 

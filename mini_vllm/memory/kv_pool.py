@@ -2,9 +2,11 @@
 
 One big pre-allocated tensor each for keys and values:
 
-    k[layer]: [num_blocks * block_size, KVH, D]   (same for v)
+    k[layer]: [KVH, num_blocks * block_size, D]   (same for v)
 
-Each row is one *slot* = one token's key (or value) for one layer.
+Each slot is one token's key (or value) for one layer. KV heads come first
+so that gathering a batch's slots directly gives [KVH, B, S, D], the layout
+decode attention's matmuls want (no re-arranging copy).
 BlockManager decides which slots a sequence owns; KVPool just reads and
 writes rows by slot number.
 
@@ -27,7 +29,7 @@ class KVPool:
         # Padding rows in fixed-shape (CUDA-graph) batches read/write it, so
         # they can never touch a real request's data.
         self.scratch_block = num_blocks
-        shape = (num_layers, (num_blocks + 1) * block_size, num_kv_heads, head_dim)
+        shape = (num_layers, num_kv_heads, (num_blocks + 1) * block_size, head_dim)
         self.k = torch.zeros(shape, dtype=dtype, device=device)
         self.v = torch.zeros(shape, dtype=dtype, device=device)
 
@@ -55,9 +57,9 @@ class KVPool:
 
     def write(self, layer: int, slots: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         """slots: [N] slot ids; k, v: [N, KVH, D]."""
-        self.k[layer, slots] = k
-        self.v[layer, slots] = v
+        self.k[layer][:, slots] = k.transpose(0, 1)
+        self.v[layer][:, slots] = v.transpose(0, 1)
 
     def gather(self, layer: int, slots: torch.Tensor):
-        """slots: [B, S] -> k, v: [B, S, KVH, D]."""
-        return self.k[layer, slots], self.v[layer, slots]
+        """slots: [B, S] -> k, v: [B, KVH, S, D]."""
+        return self.k[layer][:, slots].transpose(0, 1), self.v[layer][:, slots].transpose(0, 1)
