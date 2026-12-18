@@ -36,6 +36,7 @@ class LLMEngine:
                                    max_model_len)
         self.runner = ModelRunner(self.model, self.pool, self.manager, max_num_seqs,
                                   max_model_len, max_num_batched_tokens, use_cuda_graph)
+        self.scheduler.prefill_shape = self.runner.prefill_shape
         self.eos_ids = {i for i in (self.tokenizer.eos_token_id,
                                     self.tokenizer.convert_tokens_to_ids("<|endoftext|>"),
                                     self.tokenizer.convert_tokens_to_ids("<|im_end|>"))

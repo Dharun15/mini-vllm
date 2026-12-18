@@ -13,7 +13,7 @@ import torch
 
 from mini_vllm.memory import BlockManager, KVPool
 from mini_vllm.model.batch import run_step
-from mini_vllm.model.qwen2 import build_decode_context, build_prefill_context
+from mini_vllm.model.qwen2 import PrefillContext, build_decode_context
 
 
 def _buckets(limit, candidates):
@@ -43,12 +43,16 @@ class ModelRunner:
                                        dtype=torch.long, device=self.device)
         self.seq_lens = torch.ones(maxB, dtype=torch.long, device=self.device)
 
-        # Packed-prefill buffers: up to maxN prompt tokens in one row.
-        self.token_buckets = _buckets(max_num_batched_tokens, [64, 128, 256, 512, 1024, 2048, 4096])
-        maxN = self.token_buckets[-1]
-        self.p_ids = torch.zeros(1, maxN, dtype=torch.long, device=self.device)
-        self.p_pos = torch.zeros(1, maxN, dtype=torch.long, device=self.device)
-        self.p_seq_idx = torch.full((maxN,), -1, dtype=torch.long, device=self.device)
+        # Prefill graphs: padded batches of B prompts x T tokens, both powers
+        # of two, with B*T <= max_num_batched_tokens.
+        self.max_num_batched_tokens = max_num_batched_tokens
+        self.prefill_rows = _buckets(max_num_seqs, [1, 2, 4, 8, 16, 32, 64, 128])
+        self.prefill_lens = _buckets(max_model_len, [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192])
+        self.prefill_shapes = [(b, t) for t in self.prefill_lens for b in self.prefill_rows
+                               if b * t <= max_num_batched_tokens]
+        maxN = max_num_batched_tokens
+        self.p_ids = torch.zeros(maxN, dtype=torch.long, device=self.device)
+        self.p_pos = torch.zeros(maxN, dtype=torch.long, device=self.device)
         self.p_slots = torch.zeros(maxN, dtype=torch.long, device=self.device)
         self.p_last = torch.zeros(max_num_seqs, dtype=torch.long, device=self.device)
         self.prefill_graphs = {}
@@ -56,51 +60,55 @@ class ModelRunner:
         if use_cuda_graph:
             self.capture()
 
-    # ----- prefill (eager: shapes vary too much to graph) -----------------
+    # ----- prefill --------------------------------------------------------
 
-    def _forward_prefill(self, N):
-        ctx = build_prefill_context(self.pool, self.p_slots[:N], self.p_seq_idx[:N],
-                                    self.p_pos[0, :N])
-        return self.model(self.p_ids[:, :N], positions=self.p_pos[:, :N], ctx=ctx,
-                          logits_index=self.p_last)
+    def prefill_shape(self, num_seqs: int, max_len: int):
+        """Smallest captured (B, T) that holds num_seqs prompts of up to
+        max_len tokens, or None. The scheduler uses this to size batches."""
+        T = next((t for t in self.prefill_lens if t >= max_len), None)
+        B = next((b for b in self.prefill_rows if b >= num_seqs), None)
+        if T is None or B is None or B * T > self.max_num_batched_tokens:
+            return None
+        return B, T
+
+    def _forward_prefill(self, B, T):
+        n = B * T
+        ctx = PrefillContext(self.pool, self.p_slots[:n].view(B, T))
+        return self.model(self.p_ids[:n].view(B, T), positions=self.p_pos[:n].view(B, T),
+                          ctx=ctx, logits_index=self.p_last)
 
     @torch.no_grad()
     def prefill(self, seqs):
-        """All prompts packed into one row (no padding between them), padded
-        at the end up to a token bucket, then one graph replay."""
-        total = sum(s.num_tokens for s in seqs)
-        if total > self.token_buckets[-1]:
+        """One prompt per row, padded to a captured (B, T) shape, one replay."""
+        shape = self.prefill_shape(len(seqs), max(s.num_tokens for s in seqs))
+        if shape is None:  # too big for any graph: slower eager path
             items = [(s.seq_id, s.all_token_ids) for s in seqs]
             return run_step(self.model, self.pool, self.manager, items)
-        N = next(n for n in self.token_buckets if n >= total)
+        B, T = shape
 
         bs, scratch = self.pool.block_size, self.pool.scratch_block
-        ids, pos, seq_idx, slots, last = [], [], [], [], []
+        ids = torch.zeros(B, T, dtype=torch.long)
+        slots = (scratch * bs + torch.arange(T) % bs).repeat(B, 1)  # padding -> scratch
+        last = torch.zeros(self.p_last.shape[0], dtype=torch.long)
         for i, s in enumerate(seqs):
             toks = s.all_token_ids
-            slots += self.manager.append(s.seq_id, len(toks))
-            ids += toks
-            pos += range(len(toks))
-            seq_idx += [i] * len(toks)
-            last.append(len(ids) - 1)
-        pad = N - total
-        ids += [0] * pad
-        pos += [0] * pad
-        seq_idx += [-1] * pad
-        slots += [scratch * bs + j % bs for j in range(pad)]
-        last += [0] * (self.p_last.shape[0] - len(last))
+            n = len(toks)
+            ids[i, :n] = torch.tensor(toks)
+            slots[i, :n] = torch.tensor(self.manager.append(s.seq_id, n))
+            last[i] = i * T + n - 1
+        pos = torch.arange(T).repeat(B, 1)
 
-        self.p_ids[0, :N].copy_(torch.tensor(ids), non_blocking=True)
-        self.p_pos[0, :N].copy_(torch.tensor(pos), non_blocking=True)
-        self.p_seq_idx[:N].copy_(torch.tensor(seq_idx), non_blocking=True)
-        self.p_slots[:N].copy_(torch.tensor(slots), non_blocking=True)
-        self.p_last.copy_(torch.tensor(last), non_blocking=True)
+        n = B * T
+        self.p_ids[:n].copy_(ids.view(-1), non_blocking=True)
+        self.p_pos[:n].copy_(pos.view(-1), non_blocking=True)
+        self.p_slots[:n].copy_(slots.view(-1), non_blocking=True)
+        self.p_last.copy_(last, non_blocking=True)
 
-        if N in self.prefill_graphs:
-            graph, out = self.prefill_graphs[N]
+        if (B, T) in self.prefill_graphs:
+            graph, out = self.prefill_graphs[(B, T)]
             graph.replay()
             return out[: len(seqs)]
-        return self._forward_prefill(N)[: len(seqs)]
+        return self._forward_prefill(B, T)[: len(seqs)]
 
     # ----- decode ---------------------------------------------------------
 
@@ -117,19 +125,19 @@ class ModelRunner:
         # Run every shape once first: lazy CUDA/cuBLAS init and torch.compile
         # (re)compilation must not happen while a graph is being recorded.
         with torch.cuda.stream(stream):
-            for N in self.token_buckets:
-                self._forward_prefill(N)
+            for B, T in self.prefill_shapes:
+                self._forward_prefill(B, T)
             for NB in self.block_buckets:
                 for B in self.batch_buckets:
                     self._forward_decode(B, NB)
         torch.cuda.current_stream().wait_stream(stream)
 
         # Largest first so smaller graphs reuse its memory pool.
-        for N in reversed(self.token_buckets):
+        for B, T in sorted(self.prefill_shapes, key=lambda bt: -bt[0] * bt[1]):
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=pool_handle):
-                out = self._forward_prefill(N)
-            self.prefill_graphs[N] = (g, out)
+                out = self._forward_prefill(B, T)
+            self.prefill_graphs[(B, T)] = (g, out)
         for NB in reversed(self.block_buckets):
             for B in reversed(self.batch_buckets):
                 g = torch.cuda.CUDAGraph()

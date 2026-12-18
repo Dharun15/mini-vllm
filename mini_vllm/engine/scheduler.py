@@ -26,6 +26,9 @@ class Scheduler:
         self.max_num_seqs = max_num_seqs
         self.max_num_batched_tokens = max_num_batched_tokens
         self.max_model_len = max_model_len
+        # Optional: runner.prefill_shape(num_seqs, max_len) -> shape | None.
+        # Lets the scheduler only build prefill batches that fit a graph.
+        self.prefill_shape = None
         self.waiting: deque[Sequence] = deque()
         self.running: list[Sequence] = []
         self.num_preemptions = 0
@@ -60,6 +63,9 @@ class Scheduler:
             n = seq.num_tokens  # prompt + any tokens generated before preemption
             need = self._blocks_for(n)
             if batch and tokens + n > self.max_num_batched_tokens:
+                break
+            if batch and self.prefill_shape is not None and self.prefill_shape(
+                    len(batch) + 1, max(n, max(s.num_tokens for s in batch))) is None:
                 break
             if blocks + need > free:
                 break

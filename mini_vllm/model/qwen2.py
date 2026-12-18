@@ -82,24 +82,19 @@ def build_decode_context(pool, block_tables, seq_lens):
 
 @dataclass
 class PrefillContext:
-    """Inputs for a fixed-shape *packed* prefill step (see build_prefill_context)."""
-    pool: object  # KVPool
-    slot_mapping: torch.Tensor  # [N] where each token's K/V goes (padding -> scratch)
-    attn_mask: torch.Tensor  # [1, 1, N, N]
-    is_prefill: bool = True
+    """Fresh prompts laid out as a padded batch [B, T] (one prompt per row).
 
-
-def build_prefill_context(pool, slot_mapping, seq_idx, positions):
-    """Several fresh prompts packed back to back into ONE row of N tokens.
-
-    seq_idx[i] says which prompt token i belongs to (padding gets its own id),
-    positions[i] is its position inside that prompt. A token may attend to
-    earlier tokens of the same prompt only: a block-diagonal causal mask.
-    Pure tensor math, so it can be captured in a CUDA graph.
+    Nothing is cached yet, so each prompt only attends to its own tokens:
+    plain causal attention, which runs on PyTorch's FlashAttention kernel.
+    (Packing all prompts into ONE row with a block-diagonal mask looked
+    clever, but the kernel still computed the full N x N grid: 15x slower
+    for 16 prompts of 256 tokens.) Padding tokens sit after the real ones,
+    so causal masking already hides them from real tokens; their K/V go to
+    the pool's scratch block.
     """
-    same = seq_idx[:, None] == seq_idx[None, :]
-    causal = positions[None, :] <= positions[:, None]
-    return PrefillContext(pool, slot_mapping, (same & causal)[None, None])
+    pool: object  # KVPool
+    slot_mapping: torch.Tensor  # [B, T] pool slot for each token's K/V
+    is_prefill: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -162,11 +157,12 @@ class Attention(nn.Module):
         if getattr(ctx, "is_decode", False):
             out = self._decode_attention(q, k, v, ctx)
         elif getattr(ctx, "is_prefill", False):
-            # Fresh prompts: store K/V in the pool, attend among the packed
-            # tokens themselves (nothing cached yet, so no gather needed).
-            ctx.pool.k[self.layer_idx][:, ctx.slot_mapping] = k[0]  # [KVH, N, D]
-            ctx.pool.v[self.layer_idx][:, ctx.slot_mapping] = v[0]
-            out = self._sdpa(q, k, v, ctx.attn_mask)
+            # Fresh prompts: store K/V in the pool, then causal attention
+            # within each row (nothing cached yet, so no gather needed).
+            slots = ctx.slot_mapping.reshape(-1)
+            ctx.pool.k[self.layer_idx][:, slots] = k.transpose(0, 1).reshape(self.num_kv_heads, B * T, -1)
+            ctx.pool.v[self.layer_idx][:, slots] = v.transpose(0, 1).reshape(self.num_kv_heads, B * T, -1)
+            out = self._sdpa(q, k, v, None, causal=True)
             out = out.transpose(1, 2).reshape(B, T, self.q_size)
         else:
             if ctx is not None:
@@ -182,7 +178,7 @@ class Attention(nn.Module):
             out = out.transpose(1, 2).reshape(B, T, self.q_size)
         return self.o_proj(out)
 
-    def _sdpa(self, q, k, v, mask):
+    def _sdpa(self, q, k, v, mask, causal=False):
         """Grouped-query attention: 14 query heads share 2 KV heads.
         We expand K/V to 14 heads ourselves instead of passing enable_gqa=True:
         with a mask, enable_gqa makes PyTorch fall back to its slow "math"
@@ -190,7 +186,8 @@ class Attention(nn.Module):
         2,048 tokens on an RTX 4050)."""
         g = self.num_heads // self.num_kv_heads
         k, v = k.repeat_interleave(g, dim=1), v.repeat_interleave(g, dim=1)
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.scale)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal,
+                                              scale=self.scale)
 
     def _decode_attention(self, q, k, v, ctx: DecodeContext):
         """One new token per row; every shape is fixed so it can be graphed.
