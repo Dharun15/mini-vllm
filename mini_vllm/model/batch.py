@@ -58,7 +58,9 @@ def prepare_batch(items, manager: BlockManager, pool: KVPool, device):
         input_ids[b, :n] = torch.tensor(toks)
         positions[b, :n] = torch.arange(past, past + n)
         slot_mapping[b, :n] = torch.tensor(slots)
-        gather_slots[b, :total] = torch.tensor([manager.slot(sid, j) for j in range(total)])
+        table = torch.tensor(manager.block_table(sid))
+        j = torch.arange(total)
+        gather_slots[b, :total] = table[j // manager.block_size] * manager.block_size + j % manager.block_size
         # Causal: token at position p sees positions 0..p of its own sequence.
         q_pos = torch.arange(past, past + n)[:, None]
         attn_mask[b, 0, :n] = (k_pos[None, :] <= q_pos) & (k_pos[None, :] < total)
@@ -76,8 +78,9 @@ def run_step(model, pool: KVPool, manager: BlockManager, items):
     """One forward pass over a mixed batch. Returns last-token logits [B, vocab]."""
     device = pool.k.device
     input_ids, positions, ctx, last_index = prepare_batch(items, manager, pool, device)
-    logits = model(input_ids, positions=positions, ctx=ctx)
-    return logits[torch.arange(len(items), device=device), last_index]
+    T = input_ids.shape[1]
+    flat_last = torch.arange(len(items), device=device) * T + last_index
+    return model(input_ids, positions=positions, ctx=ctx, logits_index=flat_last)
 
 
 @torch.no_grad()

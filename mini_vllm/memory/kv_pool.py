@@ -23,7 +23,11 @@ class KVPool:
                  dtype=torch.bfloat16, device="cuda"):
         self.num_blocks = num_blocks
         self.block_size = block_size
-        shape = (num_layers, num_blocks * block_size, num_kv_heads, head_dim)
+        # One extra "scratch" block that the BlockManager never hands out.
+        # Padding rows in fixed-shape (CUDA-graph) batches read/write it, so
+        # they can never touch a real request's data.
+        self.scratch_block = num_blocks
+        shape = (num_layers, (num_blocks + 1) * block_size, num_kv_heads, head_dim)
         self.k = torch.zeros(shape, dtype=dtype, device=device)
         self.v = torch.zeros(shape, dtype=dtype, device=device)
 
