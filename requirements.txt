@@ -5,6 +5,7 @@ fastapi
 uvicorn
 sentencepiece
 protobuf
-pydanticpytest
-triton-windows; sys_platform == "win32"
+pydantic
+pytest
 httpx
+triton-windows; sys_platform == "win32"
