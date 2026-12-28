@@ -157,20 +157,33 @@ class ModelRunner:
         torch.cuda.synchronize()
 
     @torch.no_grad()
-    def step_flat(self, items):
+    def step_flat(self, items, prev_tokens=None):
         """items: [(seq, n)] = feed tokens num_computed..num_computed+n of seq.
         Returns (logits, seqs): one logits row per seq whose step reaches its
         last token (those get a new token sampled); prompt chunks that don't
-        finish the prompt produce nothing."""
+        finish the prompt produce nothing.
+
+        prev_tokens: the previous step's sampled tokens, still on the GPU.
+        Tokens the CPU doesn't know yet (-1, see Sequence.pending_row) are
+        copied from there on the GPU, so this step can be launched before
+        the previous one has finished."""
         total = sum(n for _, n in items)
         N = next(b for b in self.flat_buckets if b >= total)
         bs = self.pool.block_size
         ids, pos, slots, rows, logit_idx, sample_seqs = [], [], [], [], [], []
+        fill_dst, fill_src = [], []
         tables = torch.full((len(items), self.max_blocks), self.pool.scratch_block,
                             dtype=torch.long)
         for r, (seq, n) in enumerate(items):
             start = seq.num_computed_tokens
-            ids += seq.all_token_ids[start:start + n]
+            chunk = seq.all_token_ids[start:start + n]
+            if seq.pending_row is not None:
+                j = seq.num_tokens - 1 - start  # the pending token is the newest one
+                if 0 <= j < n:
+                    chunk[j] = 0
+                    fill_dst.append(len(ids) + j)
+                    fill_src.append(seq.pending_row)
+            ids += chunk
             pos += range(start, start + n)
             slots += self.manager.append(seq.seq_id, n)
             rows += [r] * n
@@ -182,6 +195,10 @@ class ModelRunner:
         pad = N - total
         pos_t = torch.tensor(pos + [0] * pad)
         self.f_ids[:N].copy_(torch.tensor(ids + [0] * pad), non_blocking=True)
+        if fill_dst:
+            dst = torch.tensor(fill_dst).to(self.device, non_blocking=True)
+            src = torch.tensor(fill_src).to(self.device, non_blocking=True)
+            self.f_ids[dst] = prev_tokens[src]
         self.f_pos[:N].copy_(pos_t, non_blocking=True)
         self.f_ctx[:N].copy_(pos_t + 1, non_blocking=True)
         self.f_slots[:N].copy_(torch.tensor(

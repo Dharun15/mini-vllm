@@ -50,10 +50,12 @@ def test_engine_matches_reference(cuda_graph, chunked):
     cleanup(engine)
 
 
-def test_tiny_chunks_match_reference():
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_tiny_chunks_match_reference(async_scheduling):
     """A 5-token budget cuts every prompt into many chunks, spread over many
     steps and mixed with other requests' decodes. Outputs must not change."""
-    engine = make_engine(kv_cache_gb=0.2, max_num_batched_tokens=5)
+    engine = make_engine(kv_cache_gb=0.2, max_num_batched_tokens=5,
+                         async_scheduling=async_scheduling)
     expected = reference(engine)
     seqs = engine.generate(PROMPTS, SamplingParams(max_tokens=MAX_NEW, ignore_eos=True))
     for s, exp in zip(seqs, expected):
@@ -85,4 +87,7 @@ def test_stops_at_eos_and_max_tokens():
     s3 = engine.generate(["Count: 1, 2, 3,"], SamplingParams(max_tokens=5))[0]
     assert s1.finish_reason == "stop" and s1.output_token_ids[-1] in engine.eos_ids
     assert s3.finish_reason == "length" and len(s3.output_token_ids) == 5
+    # EOS is seen one step late in async mode; the extra token must be dropped.
+    s4 = engine.generate([chat, "Count: 1, 2, 3,"], SamplingParams(max_tokens=200))[0]
+    assert s4.output_token_ids == s1.output_token_ids
     cleanup(engine)

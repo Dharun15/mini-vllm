@@ -38,6 +38,10 @@ class Sequence:
     # num_computed_tokens..num_tokens: 1 token while decoding, a prompt
     # chunk while prefilling (chunked prefill).
     num_computed_tokens: int = 0
+    # Async scheduling: the newest output token may still be on the GPU.
+    # It sits in output_token_ids as -1 until the step is read back;
+    # pending_row is its row in that step's sampled-token tensor.
+    pending_row: int | None = None
 
     arrival_time: float = field(default_factory=time.perf_counter)
     first_token_time: float | None = None

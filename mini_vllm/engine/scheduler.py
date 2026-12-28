@@ -115,9 +115,12 @@ class Scheduler:
             return max(0, min(n, room))
 
         # 1. Running requests, oldest first.
-        i = 0
+        i, blocked = 0, False
         while i < len(self.running) and budget > 0:
             seq = self.running[i]
+            if self._done(seq):  # hit max_tokens; waiting for its last read-back
+                i += 1
+                continue
             want = min(seq.num_tokens - seq.num_computed_tokens, budget)
             n = fits(seq, want)
             if want == 1 and n == 0:
@@ -131,6 +134,8 @@ class Scheduler:
                 used += self.manager.blocks_needed(seq.seq_id, n)
                 batch.append((seq, n))
                 budget -= n
+            else:
+                blocked = True
             i += 1
 
         # 2. Admit waiting requests with what's left. Keep one block per
@@ -148,11 +153,15 @@ class Scheduler:
             used += self._blocks_for(n)
             batch.append((seq, n))
             budget -= n
-        if not batch and len(self.running) > 1:
+        if not batch and blocked and len(self.running) > 1:
             # Only half-prefilled requests, none with room: free the newest.
             self._preempt(self.running.pop())
             return self._schedule_chunked()
         return ("mixed", batch) if batch else (None, [])
+
+    def _done(self, seq: Sequence) -> bool:
+        return (len(seq.output_token_ids) >= seq.params.max_tokens
+                or seq.num_tokens >= self.max_model_len)
 
     def _preempt(self, seq: Sequence):
         seq.num_computed_tokens = 0  # its cache is dropped; recompute later
@@ -164,4 +173,7 @@ class Scheduler:
 
     def finish(self, seq: Sequence):
         self.manager.free(seq.seq_id)
-        self.running.remove(seq)
+        if seq in self.running:
+            self.running.remove(seq)
+        else:  # async: preempted after its last token was already sampled
+            self.waiting.remove(seq)
