@@ -11,6 +11,14 @@ scheduler):
 
 Prefill and decode steps are kept separate so that decode steps always
 have the same shape and can be replayed as CUDA graphs (model_runner.py).
+
+With chunked=True (the default in LLMEngine) the policy becomes vLLM's
+chunked prefill: every step is ONE mixed batch under a token budget.
+  1. Every running request gets its next tokens, oldest first: 1 token if
+     it is decoding, the next prompt chunk if it is still prefilling.
+  2. Leftover budget admits waiting requests (their first prompt chunk).
+Requests that are generating never stall behind a big prefill, and a long
+prompt can't hog a step: it is cut into chunks that fit the budget.
 """
 
 from collections import deque
@@ -21,8 +29,9 @@ from mini_vllm.memory import BlockManager
 
 class Scheduler:
     def __init__(self, manager: BlockManager, max_num_seqs: int,
-                 max_num_batched_tokens: int, max_model_len: int):
+                 max_num_batched_tokens: int, max_model_len: int, chunked: bool = False):
         self.manager = manager
+        self.chunked = chunked
         self.max_num_seqs = max_num_seqs
         self.max_num_batched_tokens = max_num_batched_tokens
         self.max_model_len = max_model_len
@@ -42,7 +51,7 @@ class Scheduler:
                              f"exceeds max_model_len ({self.max_model_len})")
         if self._blocks_for(n + seq.params.max_tokens) > self.manager.num_blocks:
             raise ValueError("request can never fit in the KV cache; raise kv_cache_gb")
-        if n > self.max_num_batched_tokens:
+        if not self.chunked and n > self.max_num_batched_tokens:
             raise ValueError(f"prompt ({n}) exceeds max_num_batched_tokens")
         self.waiting.append(seq)
 
@@ -53,7 +62,10 @@ class Scheduler:
         return -(-num_tokens // self.manager.block_size)
 
     def schedule(self):
-        """Returns ("prefill" | "decode", [sequences]) or (None, [])."""
+        """Returns ("prefill" | "decode", [sequences]) or (None, []).
+        Chunked mode: ("mixed", [(sequence, num_tokens_to_feed)])."""
+        if self.chunked:
+            return self._schedule_chunked()
         # 1. Admit waiting requests (prefill).
         batch, tokens, blocks = [], 0, 0
         # Keep one block per running request in reserve for its next decode.
@@ -90,7 +102,60 @@ class Scheduler:
             self._preempt(self.running.pop())  # newest first
         return "decode", list(self.running)
 
+    def _schedule_chunked(self):
+        budget = self.max_num_batched_tokens
+        bs = self.manager.block_size
+        batch, used = [], 0  # used = blocks promised to this step
+
+        def fits(seq, n):
+            """Largest m <= n new tokens of seq whose blocks are free."""
+            free = self.manager.num_free_blocks - used
+            stored = self.manager.num_tokens(seq.seq_id)
+            room = (len(self.manager.block_table(seq.seq_id)) + free) * bs - stored
+            return max(0, min(n, room))
+
+        # 1. Running requests, oldest first.
+        i = 0
+        while i < len(self.running) and budget > 0:
+            seq = self.running[i]
+            want = min(seq.num_tokens - seq.num_computed_tokens, budget)
+            n = fits(seq, want)
+            if want == 1 and n == 0:
+                # A decode can't fit: free the newest request (maybe this one).
+                victim = self.running.pop()
+                self._preempt(victim)
+                if victim is seq:
+                    break
+                continue
+            if n > 0:
+                used += self.manager.blocks_needed(seq.seq_id, n)
+                batch.append((seq, n))
+                budget -= n
+            i += 1
+
+        # 2. Admit waiting requests with what's left. Keep one block per
+        #    running request in reserve so next step's decodes still fit.
+        while self.waiting and budget > 0 and len(self.running) < self.max_num_seqs:
+            seq = self.waiting[0]
+            reserve = len(self.running)
+            free = self.manager.num_free_blocks - used - reserve
+            n = min(seq.num_tokens, budget, max(0, free) * bs)
+            if n == 0:
+                break
+            self.waiting.popleft()
+            seq.status = SequenceStatus.RUNNING
+            self.running.append(seq)
+            used += self._blocks_for(n)
+            batch.append((seq, n))
+            budget -= n
+        if not batch and len(self.running) > 1:
+            # Only half-prefilled requests, none with room: free the newest.
+            self._preempt(self.running.pop())
+            return self._schedule_chunked()
+        return ("mixed", batch) if batch else (None, [])
+
     def _preempt(self, seq: Sequence):
+        seq.num_computed_tokens = 0  # its cache is dropped; recompute later
         self.manager.free(seq.seq_id)
         seq.status = SequenceStatus.WAITING
         seq.num_preemptions += 1

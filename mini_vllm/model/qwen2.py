@@ -14,6 +14,8 @@ Three ways to call forward():
     ctx=BatchContext    prefill / mixed batches through the paged pool (batch.py)
     ctx=DecodeContext   exactly 1 new token per row, fixed shapes, so the whole
                         step can be recorded once and replayed as a CUDA graph
+    ctx=FlatContext     chunked prefill: input_ids [1, N] is any mix of decode
+                        tokens and prompt chunks from many sequences
 """
 
 import json
@@ -108,6 +110,23 @@ class PrefillContext:
     is_prefill: bool = True
 
 
+@dataclass
+class FlatContext:
+    """One step = N tokens from any sequences, laid out as input_ids [1, N].
+
+    A decode token and a 500-token prompt chunk are the same thing here: each
+    token writes its K/V to slots[i], then attends over the first tok_ctx[i]
+    keys of block-table row tok_rows[i] (its own sequence, up to itself).
+    Everything except attention is per-token, so mixing them is free.
+    """
+    pool: object  # KVPool
+    slots: torch.Tensor  # [N] where each token's K/V goes
+    block_tables: torch.Tensor  # [R, NB] one row per sequence in the step
+    tok_rows: torch.Tensor  # [N] which row each token belongs to
+    tok_ctx: torch.Tensor  # [N] keys visible to the token (= its position + 1)
+    is_flat: bool = True
+
+
 # ---------------------------------------------------------------------------
 # Building blocks
 # ---------------------------------------------------------------------------
@@ -165,7 +184,15 @@ class Attention(nn.Module):
         v = v.view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q, k = fused.apply_rope(q, k, cos, sin)
 
-        if getattr(ctx, "is_decode", False):
+        if getattr(ctx, "is_flat", False):
+            pool, layer = ctx.pool, self.layer_idx
+            pool.k[layer][:, ctx.slots] = k[0]  # [KVH, N, D]
+            pool.v[layer][:, ctx.slots] = v[0]
+            out = paged_decode_attention(q[0].transpose(0, 1), pool.k[layer], pool.v[layer],
+                                         ctx.block_tables, ctx.tok_ctx, self.scale,
+                                         pool.block_size, tok_rows=ctx.tok_rows)
+            out = out.reshape(1, T, self.q_size)
+        elif getattr(ctx, "is_decode", False):
             out = self._decode_attention(q, k, v, ctx)
         elif getattr(ctx, "is_prefill", False):
             # Fresh prompts: store K/V in the pool, then causal attention
@@ -312,8 +339,8 @@ class Qwen2ForCausalLM(nn.Module):
             if T > 1:
                 idx = torch.arange(T, device=device)
                 attn_mask = idx[None, :] <= idx[:, None]  # [T, T], True = may attend
-        elif not getattr(ctx, "is_decode", False) and not getattr(ctx, "is_prefill", False):
-            attn_mask = ctx.attn_mask
+        else:
+            attn_mask = getattr(ctx, "attn_mask", None)
 
         x = self.model.embed_tokens(input_ids)
         cos, sin = self.rotary(positions, x.dtype)

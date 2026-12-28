@@ -13,7 +13,7 @@ import torch
 
 from mini_vllm.memory import BlockManager, KVPool
 from mini_vllm.model.batch import run_step
-from mini_vllm.model.qwen2 import PrefillContext, build_decode_context
+from mini_vllm.model.qwen2 import FlatContext, PrefillContext, build_decode_context
 
 
 def _buckets(limit, candidates):
@@ -24,8 +24,9 @@ def _buckets(limit, candidates):
 class ModelRunner:
     def __init__(self, model, pool: KVPool, manager: BlockManager,
                  max_num_seqs: int, max_model_len: int, max_num_batched_tokens: int = 4096,
-                 use_cuda_graph: bool = True):
+                 use_cuda_graph: bool = True, chunked: bool = False):
         self.model = model
+        self.chunked = chunked
         self.pool = pool
         self.manager = manager
         self.device = pool.k.device
@@ -57,7 +58,27 @@ class ModelRunner:
         self.p_last = torch.zeros(max_num_seqs, dtype=torch.long, device=self.device)
         self.prefill_graphs = {}
         self.graphs = {}
-        if use_cuda_graph:
+
+        # Chunked prefill: one graph per total-token bucket N. The kernel only
+        # walks as many blocks as each token needs, so the block-table width
+        # (max_blocks) costs nothing and needs no bucket of its own.
+        self.flat_buckets = _buckets(max_num_batched_tokens,
+                                     [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384,
+                                      512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192])
+        self.max_rows = max_num_seqs
+        self.pad_row = max_num_seqs  # all-scratch block-table row for padding tokens
+        self.f_ids = torch.zeros(maxN, dtype=torch.long, device=self.device)
+        self.f_pos = torch.zeros(maxN, dtype=torch.long, device=self.device)
+        self.f_slots = torch.zeros(maxN, dtype=torch.long, device=self.device)
+        self.f_rows = torch.full((maxN,), self.pad_row, dtype=torch.long, device=self.device)
+        self.f_ctx = torch.ones(maxN, dtype=torch.long, device=self.device)
+        self.f_tables = torch.full((max_num_seqs + 1, self.max_blocks), pool.scratch_block,
+                                   dtype=torch.long, device=self.device)
+        self.f_logits = torch.zeros(max_num_seqs, dtype=torch.long, device=self.device)
+        self.flat_graphs = {}
+        if use_cuda_graph and chunked:
+            self.capture_flat()
+        elif use_cuda_graph:
             self.capture()
 
     # ----- prefill --------------------------------------------------------
@@ -109,6 +130,74 @@ class ModelRunner:
             graph.replay()
             return out[: len(seqs)]
         return self._forward_prefill(B, T)[: len(seqs)]
+
+    # ----- chunked prefill: one mixed batch per step ----------------------
+
+    def _forward_flat(self, N):
+        ctx = FlatContext(self.pool, self.f_slots[:N], self.f_tables, self.f_rows[:N],
+                          self.f_ctx[:N])
+        L = min(N, self.max_rows)
+        return self.model(self.f_ids[:N].view(1, N), positions=self.f_pos[:N].view(1, N),
+                          ctx=ctx, logits_index=self.f_logits[:L])
+
+    @torch.no_grad()
+    def capture_flat(self):
+        pool_handle = torch.cuda.graph_pool_handle()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):  # compile + lazy init outside capture
+            for N in self.flat_buckets:
+                self._forward_flat(N)
+        torch.cuda.current_stream().wait_stream(stream)
+        for N in reversed(self.flat_buckets):  # largest first: shared memory pool
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=pool_handle):
+                out = self._forward_flat(N)
+            self.flat_graphs[N] = (g, out)
+        torch.cuda.synchronize()
+
+    @torch.no_grad()
+    def step_flat(self, items):
+        """items: [(seq, n)] = feed tokens num_computed..num_computed+n of seq.
+        Returns (logits, seqs): one logits row per seq whose step reaches its
+        last token (those get a new token sampled); prompt chunks that don't
+        finish the prompt produce nothing."""
+        total = sum(n for _, n in items)
+        N = next(b for b in self.flat_buckets if b >= total)
+        bs = self.pool.block_size
+        ids, pos, slots, rows, logit_idx, sample_seqs = [], [], [], [], [], []
+        tables = torch.full((len(items), self.max_blocks), self.pool.scratch_block,
+                            dtype=torch.long)
+        for r, (seq, n) in enumerate(items):
+            start = seq.num_computed_tokens
+            ids += seq.all_token_ids[start:start + n]
+            pos += range(start, start + n)
+            slots += self.manager.append(seq.seq_id, n)
+            rows += [r] * n
+            t = self.manager.block_table(seq.seq_id)
+            tables[r, : len(t)] = torch.tensor(t)
+            if start + n == seq.num_tokens:
+                logit_idx.append(len(ids) - 1)
+                sample_seqs.append(seq)
+        pad = N - total
+        pos_t = torch.tensor(pos + [0] * pad)
+        self.f_ids[:N].copy_(torch.tensor(ids + [0] * pad), non_blocking=True)
+        self.f_pos[:N].copy_(pos_t, non_blocking=True)
+        self.f_ctx[:N].copy_(pos_t + 1, non_blocking=True)
+        self.f_slots[:N].copy_(torch.tensor(
+            slots + [self.pool.scratch_block * bs] * pad), non_blocking=True)
+        self.f_rows[:N].copy_(torch.tensor(rows + [self.pad_row] * pad), non_blocking=True)
+        self.f_tables[: len(items)].copy_(tables, non_blocking=True)
+        L = min(N, self.max_rows)
+        self.f_logits[:L].copy_(torch.tensor(logit_idx + [0] * (L - len(logit_idx))),
+                                non_blocking=True)
+
+        if N in self.flat_graphs:
+            graph, out = self.flat_graphs[N]
+            graph.replay()
+        else:
+            out = self._forward_flat(N)
+        return out[: len(sample_seqs)], sample_seqs
 
     # ----- decode ---------------------------------------------------------
 

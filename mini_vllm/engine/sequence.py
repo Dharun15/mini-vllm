@@ -34,6 +34,10 @@ class Sequence:
     status: SequenceStatus = SequenceStatus.WAITING
     finish_reason: str | None = None  # "stop" | "length"
     num_preemptions: int = 0
+    # Tokens whose K/V are already in the cache. Each step feeds the gap
+    # num_computed_tokens..num_tokens: 1 token while decoding, a prompt
+    # chunk while prefilling (chunked prefill).
+    num_computed_tokens: int = 0
 
     arrival_time: float = field(default_factory=time.perf_counter)
     first_token_time: float | None = None

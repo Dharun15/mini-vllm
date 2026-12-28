@@ -43,3 +43,21 @@ def test_kernel_matches_reference(dtype, tol, BS):
                                  1 / math.sqrt(D), BS)
     exp = reference(q, k_cache, v_cache, block_tables, seq_lens, BS)
     assert (got.float() - exp.float()).abs().max().item() < tol
+
+
+@pytest.mark.parametrize("BS", [16, 4])
+def test_varlen_tokens_are_causal(BS):
+    """Tokens from different sequences in one launch: a decode token, and a
+    prompt chunk (positions 30..39) that must only see keys up to itself."""
+    torch.manual_seed(1)
+    H, KVH, D, num_blocks = 14, 2, 64, 256
+    k_cache = torch.randn(KVH, num_blocks * BS, D, device="cuda")
+    v_cache = torch.randn(KVH, num_blocks * BS, D, device="cuda")
+    tables = torch.randperm(num_blocks, device="cuda")[: 2 * (64 // BS)].view(2, -1)
+    rows = torch.tensor([0] + [1] * 10, device="cuda")
+    ctx = torch.tensor([50] + list(range(31, 41)), device="cuda")
+    q = torch.randn(len(rows), H, D, device="cuda")
+    got = paged_decode_attention(q, k_cache, v_cache, tables, ctx, 1 / math.sqrt(D), BS,
+                                 tok_rows=rows)
+    exp = reference(q, k_cache, v_cache, tables[rows], ctx, BS)
+    assert (got - exp).abs().max().item() < 1e-4

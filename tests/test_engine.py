@@ -39,9 +39,10 @@ def cleanup(engine):
     torch.cuda.empty_cache()
 
 
+@pytest.mark.parametrize("chunked", [True, False])
 @pytest.mark.parametrize("cuda_graph", [True, False])
-def test_engine_matches_reference(cuda_graph):
-    engine = make_engine(kv_cache_gb=0.2, use_cuda_graph=cuda_graph)
+def test_engine_matches_reference(cuda_graph, chunked):
+    engine = make_engine(kv_cache_gb=0.2, use_cuda_graph=cuda_graph, chunked_prefill=chunked)
     expected = reference(engine)
     seqs = engine.generate(PROMPTS, SamplingParams(max_tokens=MAX_NEW, ignore_eos=True))
     for s, exp in zip(seqs, expected):
@@ -49,10 +50,23 @@ def test_engine_matches_reference(cuda_graph):
     cleanup(engine)
 
 
-def test_preemption_keeps_outputs_correct():
+def test_tiny_chunks_match_reference():
+    """A 5-token budget cuts every prompt into many chunks, spread over many
+    steps and mixed with other requests' decodes. Outputs must not change."""
+    engine = make_engine(kv_cache_gb=0.2, max_num_batched_tokens=5)
+    expected = reference(engine)
+    seqs = engine.generate(PROMPTS, SamplingParams(max_tokens=MAX_NEW, ignore_eos=True))
+    for s, exp in zip(seqs, expected):
+        assert s.output_token_ids == exp
+    cleanup(engine)
+
+
+@pytest.mark.parametrize("chunked", [True, False])
+def test_preemption_keeps_outputs_correct(chunked):
     """A KV cache too small for all prompts at once forces the scheduler to
     preempt (free + later recompute) requests. Outputs must not change."""
-    engine = make_engine(kv_cache_gb=0.0025, block_size=4)  # ~26 blocks of 4 tokens
+    engine = make_engine(kv_cache_gb=0.0025, block_size=4,  # ~26 blocks of 4 tokens
+                         chunked_prefill=chunked)
     expected = reference(engine)
     seqs = engine.generate(PROMPTS, SamplingParams(max_tokens=MAX_NEW, ignore_eos=True))
     assert engine.scheduler.num_preemptions > 0, "test should force preemption"

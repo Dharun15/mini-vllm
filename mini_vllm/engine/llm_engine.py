@@ -26,17 +26,19 @@ DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 class LLMEngine:
     def __init__(self, model_name: str = DEFAULT_MODEL, kv_cache_gb: float = 2.0,
                  block_size: int = 16, max_num_seqs: int = 64, max_model_len: int = 2048,
-                 max_num_batched_tokens: int = 4096, use_cuda_graph: bool = True,
-                 dtype=torch.bfloat16):
+                 max_num_batched_tokens: int = 2048, use_cuda_graph: bool = True,
+                 dtype=torch.bfloat16, chunked_prefill: bool = True):
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.model = Qwen2ForCausalLM.from_pretrained(model_name, dtype=dtype)
         self.pool = KVPool.for_model(self.model, kv_cache_gb, block_size)
         self.manager = BlockManager(self.pool.num_blocks, block_size)
         self.scheduler = Scheduler(self.manager, max_num_seqs, max_num_batched_tokens,
-                                   max_model_len)
+                                   max_model_len, chunked=chunked_prefill)
         self.runner = ModelRunner(self.model, self.pool, self.manager, max_num_seqs,
-                                  max_model_len, max_num_batched_tokens, use_cuda_graph)
-        self.scheduler.prefill_shape = self.runner.prefill_shape
+                                  max_model_len, max_num_batched_tokens, use_cuda_graph,
+                                  chunked=chunked_prefill)
+        if not chunked_prefill:
+            self.scheduler.prefill_shape = self.runner.prefill_shape
         self.eos_ids = {i for i in (self.tokenizer.eos_token_id,
                                     self.tokenizer.convert_tokens_to_ids("<|endoftext|>"),
                                     self.tokenizer.convert_tokens_to_ids("<|im_end|>"))
@@ -64,7 +66,14 @@ class LLMEngine:
         kind, seqs = self.scheduler.schedule()
         if not seqs:
             return []
-        if kind == "prefill":
+        if kind == "mixed":
+            logits, sampled = self.runner.step_flat(seqs)
+            for seq, n in seqs:
+                seq.num_computed_tokens += n
+            seqs = sampled
+            if not seqs:  # only mid-prompt chunks this step
+                return []
+        elif kind == "prefill":
             logits = self.runner.prefill(seqs)
         else:
             logits = self.runner.decode(seqs)
