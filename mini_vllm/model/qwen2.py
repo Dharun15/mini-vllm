@@ -18,6 +18,7 @@ Three ways to call forward():
 
 import json
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -27,6 +28,12 @@ from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 
 from mini_vllm.model import fused
+
+try:  # Triton kernel that reads KV blocks in place (no gather copy).
+    from mini_vllm.model.paged_attention import paged_decode_attention
+    USE_PAGED_KERNEL = os.environ.get("MINI_VLLM_PAGED_KERNEL", "1") != "0"
+except ImportError:
+    USE_PAGED_KERNEL = False
 
 
 @dataclass
@@ -59,8 +66,10 @@ class DecodeContext:
     """Inputs for a fixed-shape decode step (see build_decode_context)."""
     pool: object  # KVPool
     write_slots: torch.Tensor  # [B] where each row's new K/V goes
-    gather_slots: torch.Tensor  # [B, S] every slot the row may read
-    key_mask: torch.Tensor  # [B, S] True = real token
+    block_tables: torch.Tensor  # [B, NB] pool blocks of each row
+    seq_lens: torch.Tensor  # [B] tokens per row, including the new one
+    gather_slots: torch.Tensor | None = None  # [B, S] (PyTorch path only)
+    key_mask: torch.Tensor | None = None  # [B, S] True = real token (PyTorch path only)
     is_decode: bool = True
 
 
@@ -72,12 +81,14 @@ def build_decode_context(pool, block_tables, seq_lens):
     """
     bs = pool.block_size
     B, NB = block_tables.shape
-    offsets = torch.arange(bs, device=block_tables.device)
-    gather_slots = (block_tables[:, :, None] * bs + offsets).reshape(B, NB * bs)
-    key_mask = torch.arange(NB * bs, device=block_tables.device)[None, :] < seq_lens[:, None]
     last = seq_lens - 1
     write_slots = block_tables.gather(1, (last // bs)[:, None])[:, 0] * bs + last % bs
-    return DecodeContext(pool, write_slots, gather_slots, key_mask)
+    ctx = DecodeContext(pool, write_slots, block_tables, seq_lens)
+    if not USE_PAGED_KERNEL:
+        offsets = torch.arange(bs, device=block_tables.device)
+        ctx.gather_slots = (block_tables[:, :, None] * bs + offsets).reshape(B, NB * bs)
+        ctx.key_mask = torch.arange(NB * bs, device=block_tables.device)[None, :] < seq_lens[:, None]
+    return ctx
 
 
 @dataclass
@@ -200,6 +211,13 @@ class Attention(nn.Module):
         pool, layer = ctx.pool, self.layer_idx
         pool.k[layer][:, ctx.write_slots] = k[:, :, 0].transpose(0, 1)  # [KVH, B, D]
         pool.v[layer][:, ctx.write_slots] = v[:, :, 0].transpose(0, 1)
+        if ctx.gather_slots is None:
+            # Triton kernel: walks each row's block table and reads K/V
+            # straight from the pool (see paged_attention.py).
+            out = paged_decode_attention(q[:, :, 0], pool.k[layer], pool.v[layer],
+                                         ctx.block_tables, ctx.seq_lens,
+                                         self.scale, pool.block_size)
+            return out.reshape(B, 1, self.q_size)
         keys = pool.k[layer][:, ctx.gather_slots]  # [KVH, B, S, D]
         values = pool.v[layer][:, ctx.gather_slots]
 
